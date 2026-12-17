@@ -2,7 +2,6 @@ package wow
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"net"
 	"slices"
@@ -13,8 +12,6 @@ import (
 )
 
 // based on https://wowdev.wiki/Login_Packet
-
-var Err2faRequired = errors.New("2fa required")
 
 type wowClient struct {
 	address string
@@ -48,7 +45,7 @@ func NewWowClient(
 	}
 }
 
-func (w *wowClient) Login(authenticator string) error {
+func (w *wowClient) Login() error {
 	conn, err := net.DialTimeout("tcp", w.address, w.timeout)
 	if err != nil {
 		return err
@@ -63,41 +60,27 @@ func (w *wowClient) Login(authenticator string) error {
 
 	err = w.readAuthLogonChallengeServer()
 	if err != nil {
-		if errors.Is(err, ErrLoginFailed) {
+		return fmt.Errorf("readAuthLogonChallengeServer error: %w", err)
+	}
+
+	authenticator := ""
+	if w.securityFlag == 4 {
+		fmt.Print("Enter authenticator code: ")
+		_, err := fmt.Scanln(&authenticator)
+		if err != nil {
 			return err
-		} else {
-			return fmt.Errorf("readAuthLogonChallengeServer error: %w", err)
 		}
 	}
-
-	if w.securityFlag != 0 && w.securityFlag != 4 {
-		return fmt.Errorf("2fa type AUTHENTICATOR supported only")
-	}
-	if w.securityFlag == 4 && authenticator == "" {
-		return Err2faRequired
-	}
-
-	w.clientPrivateKey = srp6.ClientPrivateKey()
-	w.clientPublicKey = srp6.ClientPublicKey(w.clientPrivateKey)
-	w.clientSessionKey = srp6.ClientSessionKey(
-		w.username, w.password, w.salt, w.clientPublicKey, w.clientPrivateKey, w.serverPublicKey,
-	)
-	w.clientProof = srp6.ClientProof(
-		w.username, w.salt, w.clientPublicKey, w.serverPublicKey, w.clientSessionKey,
-	)
 
 	err = w.writeAuthLogonProofClient(authenticator)
 	if err != nil {
 		return fmt.Errorf("writeAuthLogonProofClient error: %w", err)
 	}
 
+	// todo warmane can send AuthLogonChallenge with 2fa requirement at this point
 	err = w.readAuthLogonProofServer()
 	if err != nil {
-		if errors.Is(err, ErrLoginFailed) {
-			return err
-		} else {
-			return fmt.Errorf("readAuthLogonProofServer error: %w", err)
-		}
+		return fmt.Errorf("readAuthLogonProofServer error: %w", err)
 	}
 
 	err = w.writeRealmListClient()
@@ -117,6 +100,12 @@ func (w *wowClient) GetRealmList() []Realm {
 	return w.realms
 }
 
+func (w *wowClient) write(chunk []byte) error {
+	w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
+	_, err := w.conn.Write(chunk)
+	return err
+}
+
 func (w *wowClient) writeAuthLogonChallengeClient() error {
 	cmd := []byte{
 		0x0,                             // Opcode CMD_AUTH_LOGON_CHALLENGE
@@ -133,12 +122,8 @@ func (w *wowClient) writeAuthLogonChallengeClient() error {
 		byte(len(w.username)), // Username byte size
 	}
 	cmd = append(cmd, strings.ToUpper(w.username)...)
-	w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
-	_, err := w.conn.Write(cmd)
-	if err != nil {
-		return err
-	}
-	return nil
+
+	return w.write(cmd)
 }
 
 func (w *wowClient) writeAuthLogonProofClient(authenticator string) error {
@@ -156,28 +141,31 @@ func (w *wowClient) writeAuthLogonProofClient(authenticator string) error {
 		cmd = append(cmd, authenticator...)
 	}
 
-	w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
-	_, err := w.conn.Write(cmd)
-	if err != nil {
-		return err
-	}
-	return nil
+	return w.write(cmd)
 }
 
 func (w *wowClient) writeRealmListClient() error {
 	cmd := []byte{0x10, 0, 0, 0, 0}
-	w.conn.SetWriteDeadline(time.Now().Add(w.timeout))
-	_, err := w.conn.Write(cmd)
+	return w.write(cmd)
+}
+
+func (w *wowClient) read(size int) ([]byte, error) {
+	buf := make([]byte, size)
+	w.conn.SetReadDeadline(time.Now().Add(w.timeout))
+	bytesRead, err := w.conn.Read(buf)
 	if err != nil {
-		return err
+		return buf, err
 	}
-	return nil
+
+	if bytesRead >= size {
+		return buf, fmt.Errorf("body too big")
+	}
+
+	return buf, nil
 }
 
 func (w *wowClient) readAuthLogonChallengeServer() error {
-	buf := make([]byte, 256)
-	w.conn.SetReadDeadline(time.Now().Add(w.timeout))
-	bytesRead, err := w.conn.Read(buf)
+	buf, err := w.read(256)
 	if err != nil {
 		return err
 	}
@@ -193,9 +181,6 @@ func (w *wowClient) readAuthLogonChallengeServer() error {
 	}
 	if protocolVersion != 0 {
 		return fmt.Errorf("invalid protocol version %v", protocolVersion)
-	}
-	if bytesRead >= len(buf) {
-		return fmt.Errorf("body too big")
 	}
 
 	result := buf[cursor]
@@ -247,13 +232,24 @@ func (w *wowClient) readAuthLogonChallengeServer() error {
 	w.securityFlag = buf[cursor]
 	cursor++
 
+	if w.securityFlag != 0 && w.securityFlag != 4 {
+		return fmt.Errorf("2fa type AUTHENTICATOR supported only")
+	}
+
+	w.clientPrivateKey = srp6.ClientPrivateKey()
+	w.clientPublicKey = srp6.ClientPublicKey(w.clientPrivateKey)
+	w.clientSessionKey = srp6.ClientSessionKey(
+		w.username, w.password, w.salt, w.clientPublicKey, w.clientPrivateKey, w.serverPublicKey,
+	)
+	w.clientProof = srp6.ClientProof(
+		w.username, w.salt, w.clientPublicKey, w.serverPublicKey, w.clientSessionKey,
+	)
+
 	return nil
 }
 
 func (w *wowClient) readAuthLogonProofServer() error {
-	buf := make([]byte, 256)
-	w.conn.SetReadDeadline(time.Now().Add(w.timeout))
-	bytesRead, err := w.conn.Read(buf)
+	buf, err := w.read(256)
 	if err != nil {
 		return err
 	}
@@ -262,9 +258,6 @@ func (w *wowClient) readAuthLogonProofServer() error {
 	cursor := 1
 	if opcode != 1 {
 		return fmt.Errorf("invalid opcode %v", opcode)
-	}
-	if bytesRead >= len(buf) {
-		return fmt.Errorf("body too big")
 	}
 
 	result := buf[cursor]
@@ -280,9 +273,7 @@ func (w *wowClient) readAuthLogonProofServer() error {
 }
 
 func (w *wowClient) readRealmListServer() error {
-	buf := make([]byte, 4096)
-	w.conn.SetReadDeadline(time.Now().Add(w.timeout))
-	bytesRead, err := w.conn.Read(buf)
+	buf, err := w.read(4096)
 	if err != nil {
 		return err
 	}
@@ -293,12 +284,9 @@ func (w *wowClient) readRealmListServer() error {
 	if opcode != 0x10 {
 		return fmt.Errorf("invalid opcode %v", opcode)
 	}
-	if bytesRead >= len(buf) {
-		return fmt.Errorf("body too big")
-	}
 
-	cursor += 2 // size
-	cursor += 4 // padding
+	// size (x2), padding (x4)
+	cursor += 6 // size
 
 	numRealms := buf[cursor]
 	cursor += 2 // 255 realms should be enough? skip second byte
@@ -306,14 +294,8 @@ func (w *wowClient) readRealmListServer() error {
 	w.realms = make([]Realm, 0, numRealms)
 
 	for range numRealms {
-		realmType := buf[cursor]
-		cursor++
-
-		locked := buf[cursor]
-		cursor++
-
-		flag := buf[cursor]
-		cursor++
+		// realmType, locked, flag
+		cursor += 3
 
 		var name strings.Builder
 		char := buf[cursor]
@@ -333,31 +315,13 @@ func (w *wowClient) readRealmListServer() error {
 			cursor++
 		}
 
-		population := buf[cursor : cursor+4]
-		cursor += 4
+		// population (x4), numChars, category, realmId
+		cursor += 7
 
-		numChars := buf[cursor]
-		cursor++
-
-		category := buf[cursor]
-		cursor++
-
-		realmId := buf[cursor]
-		cursor++
-
-		realm := Realm{
-			realmType:  realmType,
-			locked:     locked,
-			flag:       flag,
-			Name:       name.String(),
-			Address:    address.String(),
-			population: population,
-			numChars:   numChars,
-			category:   category,
-			realmId:    realmId,
-		}
-
-		w.realms = append(w.realms, realm)
+		w.realms = append(w.realms, Realm{
+			Name:    name.String(),
+			Address: address.String(),
+		})
 	}
 
 	slices.SortFunc(w.realms, func(a, b Realm) int {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -116,25 +117,16 @@ func main() {
 	client := wow.NewWowClient(randomAddress, user, string(password), *TIMEOUT)
 
 	fmt.Printf("Connecting to %v\n", randomAddress)
-	err = client.Login("")
+	err = client.Login()
 	if err != nil {
-		if errors.Is(err, wow.Err2faRequired) {
-			fmt.Print("Enter authenticator code: ")
-			authenticator := ""
-			_, err := fmt.Scanln(&authenticator)
-			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
-			err = client.Login(authenticator)
-			if err != nil {
-				fmt.Println(err)
-				os.Exit(1)
-			}
+		if errors.Is(err, wow.ErrLoginFailed) {
+			fmt.Println(errors.Unwrap(err))
+		} else if errors.Is(err, io.EOF) {
+			fmt.Println("You have been disconnected")
 		} else {
 			fmt.Println(err)
-			os.Exit(1)
 		}
+		os.Exit(1)
 	}
 
 	realms := client.GetRealmList()

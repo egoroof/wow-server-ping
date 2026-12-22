@@ -286,7 +286,7 @@ func (w *wowClient) readRealmListServer() error {
 	}
 
 	// size (x2), padding (x4)
-	cursor += 6 // size
+	cursor += 6
 
 	numRealms := buf[cursor]
 	cursor += 2 // 255 realms should be enough? skip second byte

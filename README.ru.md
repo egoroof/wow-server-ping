@@ -170,7 +170,7 @@ scrape_configs:
 
 Вкратце:
 
-1. [Скачайте Grafana](https://grafana.com/grafana/download) - выберите Grafana OSS (не Enterprise) и Standalone Binaries (не installer)
+1. [Скачайте Grafana](https://grafana.com/grafana/download?edition=oss&platform=windows) - выберите Grafana OSS (не Enterprise) и Standalone Binaries (не installer)
 2. Распакуйте архив
 3. Создайте новый файл `custom.ini` в папке `grafana/conf/` с содержимым:
 ```ini
